@@ -106,12 +106,8 @@ gst_droidcamsrc_dev_shutter_callback (void *user)
 
   g_rec_mutex_lock (dev->lock);
 
-  if (!dev->img->image_start_sent) {
-    gst_droidcamsrc_post_message (src,
-        gst_structure_new_empty (GST_DROIDCAMSRC_CAPTURE_START));
-    dev->img->image_start_sent = TRUE;
-  }
-
+  /* The JPEG does not exist yet. photo-capture-start is posted from the
+   * compressed-image callback, once that buffer has been copied. */
   if (dev->img->preview_image_requested) {
     gst_droidcamsrc_dev_post_preview (dev);
     dev->img->preview_image_requested = FALSE;
@@ -218,12 +214,20 @@ gst_droidcamsrc_dev_compressed_image_callback (void *user, DroidMediaData * mem)
   d = g_malloc (size);
   memcpy (d, data, size);
   buffer = gst_buffer_new_wrapped (d, size);
+  /* The copy above is the photo in memory. The file write is still ahead. */
+  g_rec_mutex_lock (dev->lock);
+  if (!dev->img->image_start_sent) {
+    gst_droidcamsrc_post_message (src,
+        gst_structure_new_empty (GST_DROIDCAMSRC_CAPTURE_START));
+    dev->img->image_start_sent = TRUE;
+  }
   if (!dev->img->image_preview_sent) {
     gst_droidcamsrc_post_message (src,
         gst_structure_new_empty (GST_DROIDCAMSRC_CAPTURE_END));
     /* TODO: generate and send preview if we don't get it from HAL */
     dev->img->image_preview_sent = TRUE;
   }
+  g_rec_mutex_unlock (dev->lock);
 
   gst_droidcamsrc_timestamp (src, buffer);
 
