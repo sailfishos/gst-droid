@@ -297,7 +297,8 @@ gst_droid_media_buffer_allocator_alloc (GstAllocator * allocator,
 
   // Android YV12 requires alignment of the UV stride too.
   // So we need to reset the gst UV strides and offsets.
-  if (gst_droid_media_buffer_formats[format_index].gst_format ==
+  if (format_index != GST_DROID_MEDIA_BUFFER_FORMAT_COUNT &&
+      gst_droid_media_buffer_formats[format_index].gst_format ==
       GST_VIDEO_FORMAT_YV12) {
     gsize uvStride = ALIGN_SIZE (stride / 2,
         gst_droid_media_buffer_formats[format_index].h_align);

@@ -40,6 +40,7 @@
 #include "gstdroidcamsrcexif.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <unistd.h>
 
 GST_DEBUG_CATEGORY_EXTERN (gst_droid_camsrc_debug);
 #define GST_CAT_DEFAULT gst_droid_camsrc_debug
@@ -80,6 +81,25 @@ typedef struct _GstDroidCamSrcDevVideoData
   GstDroidCamSrcDev *dev;
   DroidMediaCameraRecordingData *data;
 } GstDroidCamSrcDevVideoData;
+
+typedef struct _GstDroidCamSrcRecordingMetadata
+{
+  GstDroidVideoNativeMetadata metadata;
+  GstBuffer *queue_buffer;
+} GstDroidCamSrcRecordingMetadata;
+
+static void
+gst_droidcamsrc_dev_release_recording_metadata (void *data, gpointer user_data)
+{
+  GstDroidCamSrcRecordingMetadata *recording =
+      (GstDroidCamSrcRecordingMetadata *) user_data;
+
+  if (recording->metadata.n_fence_fd >= 0)
+    close (recording->metadata.n_fence_fd);
+
+  gst_buffer_unref (recording->queue_buffer);
+  g_slice_free (GstDroidCamSrcRecordingMetadata, recording);
+}
 
 static void gst_droidcamsrc_dev_release_recording_frame (void *data,
     GstDroidCamSrcDevVideoData * video_data);
@@ -543,6 +563,93 @@ gst_droidcamsrc_dev_frame_available (void *user, DroidMediaBuffer * buffer)
   return true;
 }
 
+
+static void
+gst_droidcamsrc_dev_recording_buffers_released (void *user)
+{
+  GstDroidCamSrcDev *dev = (GstDroidCamSrcDev *) user;
+
+  if (dev->video_pool)
+    gst_droid_buffer_pool_media_buffers_invalidated (dev->video_pool);
+}
+
+static bool
+gst_droidcamsrc_dev_recording_buffer_created (void *user,
+    DroidMediaBuffer * buffer)
+{
+  GstDroidCamSrcDev *dev = (GstDroidCamSrcDev *) user;
+
+  if (dev->video_pool)
+    return gst_droid_buffer_pool_bind_media_buffer (dev->video_pool, buffer);
+
+  return false;
+}
+
+static bool
+gst_droidcamsrc_dev_recording_frame_available (void *user,
+    DroidMediaBuffer * buffer)
+{
+  GstDroidCamSrcDev *dev = (GstDroidCamSrcDev *) user;
+  GstBuffer *gst_buffer = NULL;
+  GstBuffer *metadata_buffer = NULL;
+  GstMemory *metadata_memory;
+  GstDroidCamSrcRecordingMetadata *recording;
+
+  if (dev->video_pool)
+    gst_buffer = gst_droid_buffer_pool_acquire_media_buffer (dev->video_pool,
+        buffer);
+
+  if (!gst_buffer) {
+    GST_WARNING ("Failed to acquire camera recording buffer");
+    return false;
+  }
+
+
+  /*
+   * Android >= 9 records through a BufferQueue.  The droid video encoder
+   * expects Android VideoNativeMetadata rather than the YUV payload itself.
+   * DroidMediaBuffer inherits ANativeWindowBuffer, so the buffer pointer is
+   * the ANWBuffer pointer required by the metadata ABI.
+   *
+   * Keep the queue GstBuffer referenced by the wrapped metadata memory.  It
+   * is returned to the camera queue only after the encoder releases the input
+   * GstBuffer.  n_fence_fd starts at -1; fence-aware recycling will be added
+   * in droidmedia once the basic ANW metadata path is proven.
+   */
+  recording = g_slice_new0 (GstDroidCamSrcRecordingMetadata);
+  recording->metadata.e_type = GST_DROID_VIDEO_METADATA_TYPE_ANW_BUFFER;
+  recording->metadata.p_buffer = buffer;
+  recording->metadata.n_fence_fd = -1;
+  recording->queue_buffer = gst_buffer;
+
+  metadata_buffer = gst_buffer_new ();
+  metadata_memory = gst_wrapped_memory_allocator_wrap (dev->wrap_allocator,
+      &recording->metadata, sizeof (recording->metadata),
+      (GFunc) gst_droidcamsrc_dev_release_recording_metadata, recording);
+  gst_buffer_insert_memory (metadata_buffer, 0, metadata_memory);
+
+  gst_droidcamsrc_timestamp (
+      GST_DROIDCAMSRC (GST_PAD_PARENT (dev->imgsrc->pad)), metadata_buffer);
+
+  g_mutex_lock (&dev->vid->lock);
+  GST_BUFFER_OFFSET (metadata_buffer) = dev->vid->video_frames;
+  GST_BUFFER_OFFSET_END (metadata_buffer) = ++dev->vid->video_frames;
+
+  if (!dev->vid->running) {
+    gst_buffer_unref (metadata_buffer);
+  } else {
+    g_mutex_lock (&dev->vidsrc->lock);
+    g_queue_push_tail (dev->vidsrc->queue, metadata_buffer);
+    g_cond_signal (&dev->vidsrc->cond);
+    g_mutex_unlock (&dev->vidsrc->lock);
+  }
+
+  g_cond_signal (&dev->vid->cond);
+  g_mutex_unlock (&dev->vid->lock);
+
+  return true;
+}
+
 GstDroidCamSrcDev *
 gst_droidcamsrc_dev_new (GstDroidCamSrcPad * vfsrc,
     GstDroidCamSrcPad * imgsrc, GstDroidCamSrcPad * vidsrc, GRecMutex * lock)
@@ -554,6 +661,7 @@ gst_droidcamsrc_dev_new (GstDroidCamSrcPad * vfsrc,
   dev = g_slice_new0 (GstDroidCamSrcDev);
   dev->cam = NULL;
   dev->queue = NULL;
+  dev->recording_queue = NULL;
   dev->running = FALSE;
   dev->use_raw_data = FALSE;
   dev->info = NULL;
@@ -572,6 +680,7 @@ gst_droidcamsrc_dev_new (GstDroidCamSrcPad * vfsrc,
   dev->lock = lock;
 
   dev->pool = NULL;
+  dev->video_pool = NULL;
 
   dev->last_preview_buffer = NULL;
   g_mutex_init (&dev->last_preview_buffer_lock);
@@ -633,11 +742,15 @@ gst_droidcamsrc_dev_open (GstDroidCamSrcDev * dev, GstDroidCamSrcCamInfo * info)
   }
 
   dev->queue = droid_media_camera_get_buffer_queue (dev->cam);
+  dev->recording_queue =
+      droid_media_camera_get_recording_buffer_queue (dev->cam);
+
 
   if (!droid_media_camera_lock (dev->cam)) {
     droid_media_camera_disconnect (dev->cam);
     dev->cam = NULL;
     dev->queue = NULL;
+    dev->recording_queue = NULL;
 
     GST_ELEMENT_ERROR (src, LIBRARY, INIT, (NULL), ("error locking camera"));
     return FALSE;
@@ -664,6 +777,7 @@ gst_droidcamsrc_dev_close (GstDroidCamSrcDev * dev)
     droid_media_camera_disconnect (dev->cam);
     dev->cam = NULL;
     dev->queue = NULL;
+    dev->recording_queue = NULL;
   }
 
   g_rec_mutex_unlock (dev->lock);
@@ -676,6 +790,7 @@ gst_droidcamsrc_dev_destroy (GstDroidCamSrcDev * dev)
 
   dev->cam = NULL;
   dev->queue = NULL;
+  dev->recording_queue = NULL;
   dev->info = NULL;
   gst_object_unref (dev->wrap_allocator);
   dev->wrap_allocator = NULL;
@@ -688,6 +803,11 @@ gst_droidcamsrc_dev_destroy (GstDroidCamSrcDev * dev)
 
   if (dev->pool) {
     gst_object_unref (dev->pool);
+  }
+
+  if (dev->video_pool) {
+    gst_object_unref (dev->video_pool);
+    dev->video_pool = NULL;
   }
 
   gst_droidcamsrc_recorder_destroy (dev->recorder);
@@ -733,6 +853,14 @@ gst_droidcamsrc_dev_init (GstDroidCamSrcDev * dev)
     cb.frame_available = gst_droidcamsrc_dev_frame_available;
     cb.buffer_created = gst_droidcamsrc_dev_buffer_created;
     droid_media_buffer_queue_set_callbacks (dev->queue, &cb, dev);
+  }
+
+  if (dev->recording_queue) {
+    DroidMediaBufferQueueCallbacks cb;
+    cb.buffers_released = gst_droidcamsrc_dev_recording_buffers_released;
+    cb.frame_available = gst_droidcamsrc_dev_recording_frame_available;
+    cb.buffer_created = gst_droidcamsrc_dev_recording_buffer_created;
+    droid_media_buffer_queue_set_callbacks (dev->recording_queue, &cb, dev);
   }
 
   gst_droidcamsrc_dev_update_params_locked (dev);
@@ -948,6 +1076,56 @@ out:
   return ret;
 }
 
+
+gboolean
+gst_droidcamsrc_dev_configure_recording_pool (GstDroidCamSrcDev * dev,
+    GstVideoInfo * info)
+{
+  GstCaps *caps;
+  GstCapsFeatures *features;
+  GstStructure *config;
+  GstBufferPool *pool;
+  guint size;
+
+  if (!dev->recording_queue) {
+    GST_WARNING ("Cannot configure recording pool without recording queue");
+    return FALSE;
+  }
+
+  caps = gst_video_info_to_caps (info);
+  if (!caps)
+    return FALSE;
+
+  features = gst_caps_features_new (
+      GST_CAPS_FEATURE_MEMORY_DROID_MEDIA_QUEUE_BUFFER, NULL);
+  gst_caps_set_features (caps, 0, features);
+
+  pool = gst_droid_buffer_pool_new ();
+  size = info->size ? info->size : 1;
+  config = gst_buffer_pool_get_config (pool);
+  gst_buffer_pool_config_set_params (config, caps, size, 0,
+      droid_media_buffer_queue_length ());
+
+  if (!gst_buffer_pool_set_config (pool, config) ||
+      !gst_buffer_pool_set_active (pool, TRUE)) {
+    GST_WARNING ("Failed to configure recording buffer pool");
+    gst_object_unref (pool);
+    gst_caps_unref (caps);
+    return FALSE;
+  }
+
+  g_rec_mutex_lock (dev->lock);
+  if (dev->video_pool) {
+    gst_buffer_pool_set_active (dev->video_pool, FALSE);
+    gst_object_unref (dev->video_pool);
+  }
+  dev->video_pool = pool;
+  g_rec_mutex_unlock (dev->lock);
+
+  gst_caps_unref (caps);
+  return TRUE;
+}
+
 gboolean
 gst_droidcamsrc_dev_start_video_recording (GstDroidCamSrcDev * dev)
 {
@@ -1024,12 +1202,19 @@ gst_droidcamsrc_dev_stop_video_recording (GstDroidCamSrcDev * dev)
 {
   GST_DEBUG ("dev stop video recording");
 
+  /* We need to make sure that some buffers have been pushed */
   gst_buffer_pool_set_flushing (dev->pool, TRUE);
 
-  /* We need to make sure that some buffers have been pushed */
   g_mutex_lock (&dev->vid->lock);
-  while (dev->vid->video_frames <= 4) {
-    g_cond_wait (&dev->vid->cond, &dev->vid->lock);
+  {
+    gint64 end_time = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
+
+    while (dev->vid->video_frames <= 4) {
+      if (!g_cond_wait_until (&dev->vid->cond, &dev->vid->lock, end_time)) {
+        GST_WARNING ("Timed out waiting for video recording frames)");
+        break;
+      }
+    }
   }
   g_mutex_unlock (&dev->vid->lock);
 

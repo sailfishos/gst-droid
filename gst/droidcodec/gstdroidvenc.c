@@ -136,13 +136,14 @@ gst_droidvenc_create_codec (GstDroidVEnc * enc)
   md.parent.width = enc->in_state->info.width;
   md.parent.height = enc->in_state->info.height;
   md.parent.fps = enc->in_state->info.fps_n / enc->in_state->info.fps_d;        // TODO: bad
-  md.parent.flags = DROID_MEDIA_CODEC_HW_ONLY;
+  /* Allow MediaCodec to select a software H.264 encoder when needed. */
+  md.parent.flags = 0;
   md.bitrate = enc->target_bitrate;
   md.stride = enc->in_state->info.width;
   md.slice_height = enc->in_state->info.height;
 
   /* TODO: get this from caps */
-  md.meta_data = true;
+  md.meta_data = GST_DROID_VIDEO_METADATA_TYPE_ANW_BUFFER;
 
   query = gst_droid_query_new_video_color_format ();
   if (!gst_pad_peer_query (GST_VIDEO_ENCODER_SINK_PAD (GST_VIDEO_ENCODER (enc)),
@@ -172,6 +173,7 @@ gst_droidvenc_create_codec (GstDroidVEnc * enc)
 
   {
     DroidMediaCodecCallbacks cb;
+    memset (&cb, 0x0, sizeof (cb));
     cb.signal_eos = gst_droidvenc_signal_eos;
     cb.error = gst_droidvenc_error;
     droid_media_codec_set_callbacks (enc->codec, &cb, enc);
@@ -586,7 +588,11 @@ gst_droidvenc_handle_frame (GstVideoEncoder * encoder,
     enc->dirty = FALSE;
   }
 
-  gst_buffer_map (frame->input_buffer, &info, GST_MAP_READ);
+  if (!gst_buffer_map (frame->input_buffer, &info, GST_MAP_READ)) {
+    goto error;
+  }
+
+
   data.data.size = info.size;
   data.data.data = info.data;
   data.sync = false;
