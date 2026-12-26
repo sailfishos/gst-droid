@@ -29,6 +29,16 @@ G_BEGIN_DECLS
 #define GST_ALLOCATOR_WRAPPED_MEMORY                    "WrappedMemory"
 #define GST_CAPS_FEATURE_MEMORY_DROID_VIDEO_META_DATA   "memory:DroidVideoMetaData"
 
+/* Android VideoNativeMetadata / MetadataBufferType ABI. */
+#define GST_DROID_VIDEO_METADATA_TYPE_ANW_BUFFER        2
+
+typedef struct
+{
+  gint32 e_type;
+  gpointer p_buffer;
+  gint n_fence_fd;
+} GstDroidVideoNativeMetadata;
+
 GstAllocator * gst_wrapped_memory_allocator_new (void);
 
 gboolean       gst_is_wrapped_memory_memory (GstMemory * mem);

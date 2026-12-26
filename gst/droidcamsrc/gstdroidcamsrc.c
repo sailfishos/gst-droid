@@ -2027,6 +2027,11 @@ gst_droidcamsrc_vidsrc_negotiate (GstDroidCamSrcPad * data)
 
   gst_droidcamsrc_recorder_update_vid (src->dev->recorder, &info, our_caps);
 
+  if (!src->dev->use_recorder &&
+      !gst_droidcamsrc_dev_configure_recording_pool (src->dev, &info)) {
+    GST_WARNING_OBJECT (src, "Failed to configure recording buffer pool");
+  }
+
 out:
   if (peer) {
     gst_caps_unref (peer);
@@ -2640,10 +2645,25 @@ gst_droidcamsrc_get_video_caps_locked (GstDroidCamSrc * src)
   }
 
   GstCaps *tpl = gst_droidcamsrc_params_get_video_caps (src->dev->params);
-  GstCaps *caps = gst_caps_new_empty ();
-  GstCaps *encoded =
-      gst_droid_codec_get_all_caps (GST_DROID_CODEC_ENCODER_VIDEO);
+  GstCaps *caps;
+  GstCaps *encoded;
   int x;
+
+  /*
+   * Android 14 Camera2 recording is delivered through the dedicated
+   * recording BufferQueue.  Advertising already-encoded video here makes
+   * camerabin choose the legacy external-recorder path (use_recorder=TRUE),
+   * bypassing that queue entirely and causing long start/stop stalls.
+   *
+   * When a recording queue exists, expose only the raw metadata caps so the
+   * droidvenc path consumes our VideoNativeMetadata buffers.
+   */
+  if (src->dev->recording_queue) {
+    return gst_caps_simplify (tpl);
+  }
+
+  caps = gst_caps_new_empty ();
+  encoded = gst_droid_codec_get_all_caps (GST_DROID_CODEC_ENCODER_VIDEO);
 
   struct Data data;
   data.result = caps;

@@ -41,6 +41,7 @@ struct _GstDroidCamSrcDev
 {
   DroidMediaCamera *cam;
   DroidMediaBufferQueue *queue;
+  DroidMediaBufferQueue *recording_queue;
   GstDroidCamSrcParams *params;
   GstDroidCamSrcPad *vfsrc;
   GstDroidCamSrcPad *imgsrc;
@@ -56,6 +57,7 @@ struct _GstDroidCamSrcDev
   GstDroidCamSrcImageCaptureState *img;
   GstDroidCamSrcVideoCaptureState *vid;
   GstBufferPool *pool;
+  GstBufferPool *video_pool;
   DroidMediaCameraConstants c;
   GstVideoFormat viewfinder_format;
 
@@ -86,6 +88,8 @@ gboolean gst_droidcamsrc_dev_set_params (GstDroidCamSrcDev * dev);
 gboolean gst_droidcamsrc_dev_capture_image (GstDroidCamSrcDev * dev);
 
 gboolean gst_droidcamsrc_dev_start_video_recording (GstDroidCamSrcDev * dev);
+gboolean gst_droidcamsrc_dev_configure_recording_pool (GstDroidCamSrcDev * dev,
+                                                        GstVideoInfo * info);
 void gst_droidcamsrc_dev_stop_video_recording (GstDroidCamSrcDev * dev);
 
 void gst_droidcamsrc_dev_update_params (GstDroidCamSrcDev * dev);

@@ -252,9 +252,20 @@ gst_droid_codec_get_all_caps (GstDroidCodecType type)
       md.flags = DROID_MEDIA_CODEC_HW_ONLY;
       if (!droid_media_codec_is_supported (&md,
               type == GST_DROID_CODEC_ENCODER_VIDEO)) {
-        GST_INFO ("No hardware support found for %s, disabling codec",
-            codecs[x].droid);
-        continue;
+        /*
+         * Android 14 hybris can return an empty MediaCodecList result for
+         * HW_ONLY encoder probing even though the codec can still be created.
+         * Keep H.264 visible so encodebin can instantiate droidvenc and let
+         * the real MediaCodec creation path decide whether it is usable.
+         */
+        if (type == GST_DROID_CODEC_ENCODER_VIDEO &&
+            g_strcmp0 (codecs[x].droid, "video/avc") == 0) {
+          GST_WARNING ("H.264 HW support probe failed; advertising encoder for runtime validation");
+        } else {
+          GST_INFO ("No hardware support found for %s, disabling codec",
+              codecs[x].droid);
+          continue;
+        }
       }
     }
 
